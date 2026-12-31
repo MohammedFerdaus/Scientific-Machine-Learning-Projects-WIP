@@ -1,108 +1,116 @@
-using NNlib
+using NNlib          
 using Random
+using Statistics
+using Serialization
 
-const DEFAULT_HIDDEN_SIZE = 32
-const DEFAULT_LAYER_COUNT = 4
-const FLUX_SCALE = 0.05f0
+const DEFAULT_CONFIG = (channels = 64, kept_modes = 16, layer_count = 4)
 
-function _glorot_uniform(generator, rows, columns)
-    bound = Float32(sqrt(6.0 / (rows + columns)))
+map_arrays(leaf::AbstractArray, transform) = transform(leaf)
+map_arrays(group::NamedTuple, transform) = map(field -> map_arrays(field, transform), group)
+map_arrays(group::Tuple, transform) = map(field -> map_arrays(field, transform), group)
+
+function count_parameters(parameters)
+    total = Ref(0)
+    map_arrays(parameters, leaf -> (total[] += length(leaf); leaf))
     
-    return (2.0f0 .* rand(generator, Float32, rows, columns) .- 1.0f0) .* bound
+    return total[]
 end
 
-function init_mlp(input_size, hidden_size, output_size, generator)
-    first_weight = _glorot_uniform(generator, hidden_size, input_size)
-    first_bias = zeros(Float32, hidden_size)
+function xavier_uniform(rng, row_count, column_count)
+    bound = Float32(sqrt(6 / (row_count + column_count)))
     
-    second_weight = _glorot_uniform(generator, output_size, hidden_size)
-    second_bias = zeros(Float32, output_size)
-    
-    return (first_weight = first_weight, first_bias = first_bias,
-            second_weight = second_weight, second_bias = second_bias)
+    return (2 .* rand(rng, Float32, row_count, column_count) .- 1) .* bound
 end
 
-function apply_mlp(mlp, inputs)
-    first_weight, first_bias, second_weight, second_bias = mlp
-    hidden = gelu.(first_weight * inputs .+ first_bias)
+function initialize_fourier_layer(rng, config)
+    channels = config.channels
+    kept_modes = config.kept_modes
     
-    return second_weight * hidden .+ second_bias
+    spectral_scale = Float32(sqrt(1 / (2 * channels)))
+    spectral_real = spectral_scale .* randn(rng, Float32, channels, channels, kept_modes)
+    spectral_imaginary = spectral_scale .* randn(rng, Float32, channels, channels, kept_modes)
+    
+    pointwise_weight = xavier_uniform(rng, channels, channels)
+    pointwise_bias = zeros(Float32, channels, 1, 1)
+    
+    return (spectral_real = spectral_real, spectral_imaginary = spectral_imaginary,
+            pointwise_weight = pointwise_weight, pointwise_bias = pointwise_bias)
 end
 
-function init_model(generator; hidden_size = DEFAULT_HIDDEN_SIZE, number_of_layers = DEFAULT_LAYER_COUNT)
-    node_encoder = init_mlp(NODE_FEATURE_COUNT, hidden_size, hidden_size, generator)
-    edge_encoder = init_mlp(EDGE_FEATURE_COUNT, hidden_size, hidden_size, generator)
+function initialize_parameters(rng, config)
+    channels = config.channels
+    
+    lifting = (weight = xavier_uniform(rng, channels, 1), bias = zeros(Float32, channels, 1, 1))
+    fourier_layers = ntuple(index -> initialize_fourier_layer(rng, config), config.layer_count)
+    
+    projection = (weight = xavier_uniform(rng, 1, channels), bias = zeros(Float32, 1, 1, 1))
+    parameters = (lifting = lifting, fourier_layers = fourier_layers, projection = projection)
+    
+    return map_arrays(parameters, move_to_device)
+end
 
-    layers = ntuple(number_of_layers) do _
-        (message = init_mlp(3 * hidden_size, hidden_size, hidden_size, generator),
-         update = init_mlp(2 * hidden_size, hidden_size, hidden_size, generator))
+function pointwise_linear(weight, bias, values)
+    input_channels, point_count, batch_count = size(values)
+    flat_values = reshape(values, input_channels, :)
+    mixed = weight * flat_values
+    
+    return reshape(mixed, size(weight, 1), point_count, batch_count) .+ bias
+end
+
+function spectral_convolution(spectral_real, spectral_imaginary, values)
+    point_count = size(values, 2)
+    spectrum = spectral_forward(values, size(spectral_real, 3))     
+    
+    modes_last = permutedims(spectrum, (1, 3, 2))                   
+    weights = complex.(spectral_real, spectral_imaginary)          
+    
+    mixed = batched_mul(weights, modes_last)                     
+    mixed_spectrum = permutedims(mixed, (1, 3, 2))                 
+    
+    return spectral_inverse(mixed_spectrum, point_count)
+end
+
+function fourier_layer(layer, values, apply_activation)
+    spectral_part = spectral_convolution(layer.spectral_real, layer.spectral_imaginary, values)
+    pointwise_part = pointwise_linear(layer.pointwise_weight, layer.pointwise_bias, values)
+    
+    combined = spectral_part .+ pointwise_part
+    
+    return apply_activation ? gelu.(combined) : combined
+end
+
+function fno_forward(parameters, input)
+    values = pointwise_linear(parameters.lifting.weight, parameters.lifting.bias, input)
+    layer_count = length(parameters.fourier_layers)
+    
+    for (layer_index, layer) in enumerate(parameters.fourier_layers)
+        values = fourier_layer(layer, values, layer_index < layer_count)
     end
-
-    raw_decoder = init_mlp(3 * hidden_size, hidden_size, 1, generator)
-    decoder = merge(raw_decoder, (
-        second_weight = zeros(Float32, 1, hidden_size),
-        second_bias = zeros(Float32, 1)))
-
-    return (
-        node_encoder = node_encoder,
-        edge_encoder = edge_encoder,
-        layers = layers,
-        decoder = decoder)
+    
+    return pointwise_linear(parameters.projection.weight, parameters.projection.bias, values)
 end
 
-function encode(model, temperature, graph)
-    node_hidden = apply_mlp(model.node_encoder, node_features(temperature, graph))
-    edge_hidden = apply_mlp(model.edge_encoder, edge_features(temperature, graph))
+function relative_l2_per_sample(prediction, target)
+    error_energy = sum(abs2, prediction .- target; dims = (1, 2))
+    target_energy = sum(abs2, target; dims = (1, 2))
     
-    return node_hidden, edge_hidden
+    return vec(sqrt.(error_energy .+ 1f-12) ./ sqrt.(target_energy))
 end
 
-function _scatter_sum(values, indices, num_targets)
-    feature_dim = size(values, 1)
+function batch_loss(parameters, input, target)
+    prediction = fno_forward(parameters, input)
     
-    return NNlib.scatter(+, values, indices; dstsize = (feature_dim, num_targets))
+    return mean(relative_l2_per_sample(prediction, target))
 end
 
-function message_pass(layer, node_hidden, edge_hidden, graph)
-    receiver_states = node_hidden[:, graph.receivers]
-    sender_states = node_hidden[:, graph.senders]
-    inputs = vcat(receiver_states, sender_states, edge_hidden)
-
-    messages = apply_mlp(layer.message, inputs)
-    summed = _scatter_sum(messages, graph.receivers, graph.number_of_nodes)
-    change = apply_mlp(layer.update, vcat(node_hidden, summed))
-    
-    return node_hidden .+ change
+function save_checkpoint(path, parameters, config, scalars, history)
+    cpu_parameters = map_arrays(parameters, Array)
+    mkpath(dirname(path))
+    serialize(path, (parameters = cpu_parameters, config = config, scalars = scalars, history = history))
 end
 
-function decode_flux(decoder, node_hidden, edge_hidden, graph)
-    receiver_states = node_hidden[:, graph.receivers]
-    sender_states = node_hidden[:, graph.senders]
-    raw = apply_mlp(decoder, vcat(receiver_states, sender_states, edge_hidden))
-    E = length(graph.conductance) ÷ 2
-
-    raw_fwd = raw[:, 1:E]
-    raw_rev = raw[:, E+1:2E]
+function load_checkpoint(path)
+    checkpoint = deserialize(path)
     
-    cond_fwd = reshape(graph.conductance[1:E], 1, E)
-    forward = cond_fwd .* (0.5f0 .* (raw_fwd .- raw_rev)) * FLUX_SCALE
-    
-    return hcat(forward, .-forward)
-end
-
-function predict_step(model, temperature, graph, boundary_values)
-    node_hidden, edge_hidden = encode(model, temperature, graph)
-
-    for layer in model.layers
-        node_hidden = message_pass(layer, node_hidden, edge_hidden, graph)
-    end
-
-    flux = decode_flux(model.decoder, node_hidden, edge_hidden, graph)
-    net_flux = vec(_scatter_sum(flux, graph.receivers, graph.number_of_nodes))
-
-    temp_32 = Float32.(temperature)
-    boundary_32 = Float32.(boundary_values)
-    candidate = temp_32 .+ (graph.time_step ./ graph.capacity) .* (graph.load .+ net_flux)
-
-    return ifelse.(graph.is_boundary, boundary_32, candidate)
+    return merge(checkpoint, (parameters = map_arrays(checkpoint.parameters, move_to_device),))
 end

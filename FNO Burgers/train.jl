@@ -1,133 +1,96 @@
-using NNlib
-using Zygote
+include("fft.jl")
+include("data.jl")
+include("model.jl")
 using Optimisers
+using Zygote
 using Random
-using Serialization
+using Statistics
+using Printf
+using CUDA
 
-const DEFAULT_ITERATIONS = 20000
-const DEFAULT_BATCH_SIZE = 8
-const DEFAULT_LEARNING_RATE = 3e-3
-const DEFAULT_RESET_PROBABILITY = 0.05   
+const DATA_PATH = joinpath(@__DIR__, "data", "burgers_dataset.jls")
+const CHECKPOINT_PATH = joinpath(@__DIR__, "data", "fno_checkpoint.jls")
+const BATCH_SIZE = 20
+const EPOCH_COUNT = 500
+const BASE_LEARNING_RATE = 1.0f-3
+const LEARNING_RATE_DECAY = 0.5f0
+const DECAY_INTERVAL = 100         
+const GLOBAL_SEED = 1234
+const LOG_INTERVAL = 10
 
-function sample_initial_field(mesh, generator; number_of_modes = 4)
-    positions = mesh.positions
-    number_of_nodes = size(positions, 2)
-    domain_length = maximum(@view positions[1, :])
-
-    field = zeros(Float64, number_of_nodes)
-    for mode_x in 1:number_of_modes
-        for mode_y in 1:number_of_modes
-            amplitude = (2.0 * rand(generator) - 1.0) / (mode_x * mode_y)
-            for i in 1:number_of_nodes
-                x = positions[1, i]
-                y = positions[2, i]
-                field[i] += amplitude * sin(mode_x * π * x / domain_length) * sin(mode_y * π * y / domain_length)
-            end
-        end
-    end
+function learning_rate_for_epoch(epoch)
+    completed_intervals = floor(Int, (epoch - 1) / DECAY_INTERVAL)
     
-    field[mesh.is_boundary] .= 0.0
-    
-    return Float32.(field)
+    return BASE_LEARNING_RATE * LEARNING_RATE_DECAY ^ completed_intervals
 end
 
-function make_problems(number_of_problems, generator; time_step = DEFAULT_TIME_STEP)
-    problems = Vector{NamedTuple}(undef, number_of_problems)
-    for i in 1:number_of_problems
-        seed = rand(generator, UInt64)
-        mesh = build_mesh(; seed = seed)
+function training_step(parameters, optimizer_state, input_batch, target_batch)
+    result = Zygote.withgradient(candidate -> batch_loss(candidate, input_batch, target_batch), parameters)
+    gradients = result.grad[1]
+    optimizer_state, parameters = Optimisers.update(optimizer_state, parameters, gradients)
+    
+    return (parameters, optimizer_state, result.val)
+end
+
+function train_model(config, prepared; epoch_count = EPOCH_COUNT, batch_size = BATCH_SIZE,
+                     seed = GLOBAL_SEED, log_interval = LOG_INTERVAL)
+    rng = Xoshiro(seed)
+    parameters = initialize_parameters(rng, config)
+    
+    optimizer_state = Optimisers.setup(Optimisers.Adam(BASE_LEARNING_RATE), parameters)
+    history = (train_loss = Float32[], validation_loss = Float32[])
+    
+    best_validation = Inf32
+    best_parameters = map_arrays(parameters, copy)
+    
+    sample_count = size(prepared.train.input, 3)
+
+    for epoch in 1:epoch_count
+        Optimisers.adjust!(optimizer_state, learning_rate_for_epoch(epoch))
         
-        conductivity = sample_conductivity(mesh, generator)
-        source = sample_source(mesh, generator)
-        system = assemble_system(mesh, conductivity, source)
+        batches = batch_indices(sample_count, batch_size, rng)
+        batch_losses = Float32[]
         
-        graph = build_graph(mesh, system, time_step)
-        problems[i] = (mesh = mesh, system = system, graph = graph)
-    end
-    
-    return problems
-end
-
-function residual_loss(next_temperature, temperature, graph)
-    temp_32 = Float32.(temperature)
-    next_32 = Float32.(next_temperature)
-
-    exchange = graph.conductance .* (next_32[graph.senders] .- next_32[graph.receivers])
-    net_exchange = vec(NNlib.scatter(+, reshape(exchange, 1, :), graph.receivers; dstsize = (1, graph.number_of_nodes)))
-    
-    total_conductance = vec(NNlib.scatter(+, reshape(graph.conductance, 1, :), graph.receivers; dstsize = (1, graph.number_of_nodes)))
-    inv_dt_capacity = graph.capacity ./ graph.time_step
-   
-    storage = inv_dt_capacity .* (next_32 .- temp_32)
-    residual = storage .- net_exchange .- graph.load
-   
-    scaled = residual ./ (inv_dt_capacity .+ total_conductance)
-    free_mask = .!graph.is_boundary
-    
-    return sum((scaled .^ 2) .* Float32.(free_mask)) / max(sum(Float32.(free_mask)), 1.0f0)
-end
-
-function train_model(
-    model,
-    problems,
-    generator;
-    number_of_iterations = DEFAULT_ITERATIONS,
-    batch_size = DEFAULT_BATCH_SIZE,
-    learning_rate = DEFAULT_LEARNING_RATE,
-    reset_probability = DEFAULT_RESET_PROBABILITY)
-    
-    num_problems = length(problems)
-    actual_batch_size = min(batch_size, num_problems)
-
-    pool = [sample_initial_field(p.mesh, generator) for p in problems]
-    rule = OptimiserChain(ClipGrad(1.0), Adam(learning_rate))
-    optimiser_state = Optimisers.setup(rule, model)
-    loss_history = Float32[]
-    sizehint!(loss_history, number_of_iterations)
-
-    half_decay_iter = number_of_iterations ÷ 2
-    three_quarter_decay_iter = (3 * number_of_iterations) ÷ 4
-    current_lr = learning_rate
-
-    for iter in 1:number_of_iterations
-        picks = randperm(generator, num_problems)[1:actual_batch_size]
-        batch = batch_graphs([problems[i].graph for i in picks])
-        temperature = vcat([pool[i] for i in picks]...)
-        boundary_values = zeros(Float32, batch.number_of_nodes)
-
-        loss, grads = Zygote.withgradient(model) do m
-            next_temp = predict_step(m, temperature, batch, boundary_values)
-            residual_loss(next_temp, temperature, batch)
+        for indices in batches
+            input_batch, target_batch = take_batch(prepared.train, indices)
+            parameters, optimizer_state, loss_value =
+                training_step(parameters, optimizer_state, input_batch, target_batch)
+            push!(batch_losses, loss_value)
         end
-
-        optimiser_state, model = Optimisers.update(optimiser_state, model, grads[1])
-        push!(loss_history, Float32(loss))
-
-        prediction = predict_step(model, temperature, batch, boundary_values)
-
-        offset = 0
-        for p_idx in picks
-            n_nodes = problems[p_idx].graph.number_of_nodes
-            if rand(generator) < reset_probability
-                pool[p_idx] = sample_initial_field(problems[p_idx].mesh, generator)
-            else
-                pool[p_idx] = copy(prediction[offset+1:offset+n_nodes])
-            end
-            offset += n_nodes
+        
+        train_loss = mean(batch_losses)
+        validation_loss = batch_loss(parameters, prepared.validation.input, prepared.validation.target)
+        
+        push!(history.train_loss, train_loss)
+        push!(history.validation_loss, validation_loss)
+        
+        if validation_loss < best_validation
+            best_validation = validation_loss
+            best_parameters = map_arrays(parameters, copy)
         end
-
-        if iter == half_decay_iter || iter == three_quarter_decay_iter
-            current_lr *= 0.5
-            Optimisers.adjust!(optimiser_state, current_lr)
-        end
-
-        if iter % 500 == 0 || iter == 1
-            println("iter=", iter, " loss=", Float32(loss))
+        
+        if epoch % log_interval == 0
+            @printf("Epoch %4d  train %.4e  validation %.4e  lr %.2e\n",
+                    epoch, train_loss, validation_loss, learning_rate_for_epoch(epoch))
         end
     end
 
-    return model, loss_history
+    return (parameters = best_parameters, history = history)
 end
 
-save_model(path, model) = serialize(path, model)
-load_model(path) = deserialize(path)
+function main()
+    USE_GPU || error("No working NVIDIA GPU found. Run CUDA.versioninfo() to see why.")
+    println("Training on GPU: ", CUDA.name(CUDA.device()))
+    
+    prepared = prepare_data(DATA_PATH)
+    result = train_model(DEFAULT_CONFIG, prepared)
+    
+    test_error = batch_loss(result.parameters, prepared.test.input, prepared.test.target)
+    @printf("Test relative L2 error: %.4e\n", test_error)
+    
+    save_checkpoint(CHECKPOINT_PATH, result.parameters, DEFAULT_CONFIG, prepared.scalars, result.history)
+end
+
+if abspath(PROGRAM_FILE) == @__FILE__
+    main()
+end
