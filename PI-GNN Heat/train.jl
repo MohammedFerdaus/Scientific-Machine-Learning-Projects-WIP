@@ -1,132 +1,115 @@
+using Random
 using NNlib
 using Zygote
 using Optimisers
-using Random
+using Adapt
 using Serialization
 
-const DEFAULT_ITERATIONS = 20000
-const DEFAULT_BATCH_SIZE = 8
+const DEFAULT_ITERATIONS = 10000
+const DEFAULT_BATCH_SIZE = 16
 const DEFAULT_LEARNING_RATE = 3e-3
-const DEFAULT_RESET_PROBABILITY = 0.05   
 
 function sample_initial_field(mesh, generator; number_of_modes = 4)
-    positions = mesh.positions
-    number_of_nodes = size(positions, 2)
-    domain_length = maximum(@view positions[1, :])
+    x = mesh.positions[1, :]
+    y = mesh.positions[2, :]
+    
+    domain_length = maximum(x)
+    field = zeros(length(x))
 
-    field = zeros(Float64, number_of_nodes)
-    for mode_x in 1:number_of_modes
-        for mode_y in 1:number_of_modes
-            amplitude = (2.0 * rand(generator) - 1.0) / (mode_x * mode_y)
-            for i in 1:number_of_nodes
-                x = positions[1, i]
-                y = positions[2, i]
-                field[i] += amplitude * sin(mode_x * π * x / domain_length) * sin(mode_y * π * y / domain_length)
-            end
-        end
+    for mode_x in 1:number_of_modes, mode_y in 1:number_of_modes
+        amplitude = (2 * rand(generator) - 1) / (mode_x * mode_y)
+        field .+= amplitude .* sinpi.(mode_x .* x ./ domain_length) .* sinpi.(mode_y .* y ./ domain_length)
     end
-    
-    field[mesh.is_boundary] .= 0.0
-    
+
+    field[mesh.is_boundary] .= 0
     return Float32.(field)
 end
 
-function make_problems(number_of_problems, generator; time_step = DEFAULT_TIME_STEP)
-    problems = Vector{NamedTuple}(undef, number_of_problems)
-    for i in 1:number_of_problems
-        seed = rand(generator, UInt64)
-        mesh = build_mesh(; seed = seed)
-        
-        conductivity = sample_conductivity(mesh, generator)
-        source = sample_source(mesh, generator)
-        system = assemble_system(mesh, conductivity, source)
-        
-        graph = build_graph(mesh, system, time_step)
-        problems[i] = (mesh = mesh, system = system, graph = graph)
-    end
+function make_problem(seed; domain_length = DEFAULT_DOMAIN_LENGTH, time_step = DEFAULT_TIME_STEP)
+    generator = MersenneTwister(seed)
+    mesh = build_mesh(; domain_length = domain_length, seed = seed)
     
-    return problems
+    conductivity = sample_conductivity(mesh, generator)
+    source = sample_source(mesh, generator)
+    
+    system = assemble_system(mesh, conductivity, source)
+    graph = build_graph(mesh, system, time_step)
+    
+    return (; mesh, system, graph, conductivity, source)
 end
+
+make_problems(number_of_problems, generator) =
+    [make_problem(rand(generator, 1:10^9)) for _ in 1:number_of_problems]
+
 
 function residual_loss(next_temperature, temperature, graph)
-    temp_32 = Float32.(temperature)
-    next_32 = Float32.(next_temperature)
+    difference = NNlib.gather(next_temperature, graph.senders) .-
+                 NNlib.gather(next_temperature, graph.receivers)
+    exchange = reshape(graph.conductance .* difference, 1, :)
+    net_exchange = vec(sum_into_receivers(exchange, graph))
 
-    exchange = graph.conductance .* (next_32[graph.senders] .- next_32[graph.receivers])
-    net_exchange = vec(NNlib.scatter(+, reshape(exchange, 1, :), graph.receivers; dstsize = (1, graph.number_of_nodes)))
-    
-    total_conductance = vec(NNlib.scatter(+, reshape(graph.conductance, 1, :), graph.receivers; dstsize = (1, graph.number_of_nodes)))
-    inv_dt_capacity = graph.capacity ./ graph.time_step
-   
-    storage = inv_dt_capacity .* (next_32 .- temp_32)
-    residual = storage .- net_exchange .- graph.load
-   
-    scaled = residual ./ (inv_dt_capacity .+ total_conductance)
-    free_mask = .!graph.is_boundary
-    
-    return sum((scaled .^ 2) .* Float32.(free_mask)) / max(sum(Float32.(free_mask)), 1.0f0)
+    residual = graph.inverse_step .* (next_temperature .- temperature) .- net_exchange .- graph.load
+    scaled = residual .* graph.residual_scale .* graph.free_mask
+
+    return sum(abs2, scaled) / Zygote.dropgrad(sum(graph.free_mask))
 end
 
-function train_model(
-    model,
-    problems,
-    generator;
-    number_of_iterations = DEFAULT_ITERATIONS,
-    batch_size = DEFAULT_BATCH_SIZE,
-    learning_rate = DEFAULT_LEARNING_RATE,
-    reset_probability = DEFAULT_RESET_PROBABILITY)
+function train_model(model, problems, generator;
+                     number_of_iterations = DEFAULT_ITERATIONS,
+                     batch_size = DEFAULT_BATCH_SIZE,
+                     learning_rate = DEFAULT_LEARNING_RATE,
+                     device = identity,
+                     checkpoint_path = nothing,
+                     report_interval = 500)
     
-    num_problems = length(problems)
-    actual_batch_size = min(batch_size, num_problems)
-
-    pool = [sample_initial_field(p.mesh, generator) for p in problems]
-    rule = OptimiserChain(ClipGrad(1.0), Adam(learning_rate))
+    model = device(model)
+    rule = Optimisers.OptimiserChain(Optimisers.ClipGrad(1f0), Optimisers.Adam(learning_rate))
     optimiser_state = Optimisers.setup(rule, model)
+    pool = [sample_initial_field(problem.mesh, generator) for problem in problems]
     loss_history = Float32[]
-    sizehint!(loss_history, number_of_iterations)
+    current_learning_rate = learning_rate
+    start_time = time()
 
-    half_decay_iter = number_of_iterations ÷ 2
-    three_quarter_decay_iter = (3 * number_of_iterations) ÷ 4
-    current_lr = learning_rate
+    for iteration in 1:number_of_iterations
+        picks = randperm(generator, length(problems))[1:min(batch_size, length(problems))]
+        graph = device(batch_graphs([problems[pick].graph for pick in picks]))
+        
+        temperature = device(reduce(vcat, pool[picks]))
+        boundary_values = device(zeros(Float32, graph.number_of_nodes))
 
-    for iter in 1:number_of_iterations
-        picks = randperm(generator, num_problems)[1:actual_batch_size]
-        batch = batch_graphs([problems[i].graph for i in picks])
-        temperature = vcat([pool[i] for i in picks]...)
-        boundary_values = zeros(Float32, batch.number_of_nodes)
-
-        loss, grads = Zygote.withgradient(model) do m
-            next_temp = predict_step(m, temperature, batch, boundary_values)
-            residual_loss(next_temp, temperature, batch)
+        loss, gradients = Zygote.withgradient(model) do network
+            prediction = predict_step(network, temperature, graph, boundary_values)
+            residual_loss(prediction, temperature, graph)
         end
+        
+        optimiser_state, model = Optimisers.update(optimiser_state, model, gradients[1])
+        push!(loss_history, loss)
 
-        optimiser_state, model = Optimisers.update(optimiser_state, model, grads[1])
-        push!(loss_history, Float32(loss))
-
-        prediction = predict_step(model, temperature, batch, boundary_values)
-
+        reset_probability = iteration <= number_of_iterations ÷ 2 ? 1.0 : 0.1
+        prediction = Array(predict_step(model, temperature, graph, boundary_values))
         offset = 0
-        for p_idx in picks
-            n_nodes = problems[p_idx].graph.number_of_nodes
-            if rand(generator) < reset_probability
-                pool[p_idx] = sample_initial_field(problems[p_idx].mesh, generator)
-            else
-                pool[p_idx] = copy(prediction[offset+1:offset+n_nodes])
-            end
-            offset += n_nodes
+        for pick in picks
+            number_of_nodes = problems[pick].graph.number_of_nodes
+            pool[pick] = rand(generator) < reset_probability ?
+                sample_initial_field(problems[pick].mesh, generator) :
+                prediction[offset+1:offset+number_of_nodes]
+            offset += number_of_nodes
         end
 
-        if iter == half_decay_iter || iter == three_quarter_decay_iter
-            current_lr *= 0.5
-            Optimisers.adjust!(optimiser_state, current_lr)
+        if iteration == number_of_iterations ÷ 2 || iteration == 3 * number_of_iterations ÷ 4
+            current_learning_rate /= 2
+            Optimisers.adjust!(optimiser_state, current_learning_rate)
         end
 
-        if iter % 500 == 0 || iter == 1
-            println("iter=", iter, " loss=", Float32(loss))
+        if iteration == 1 || iteration % report_interval == 0
+            rate = round(iteration / (time() - start_time); digits = 2)
+            println("iteration ", iteration, "  loss ", loss, "  iterations per second ", rate)
+            isnothing(checkpoint_path) || save_model(checkpoint_path, adapt(Array, model))
+            flush(stdout)
         end
     end
 
-    return model, loss_history
+    return adapt(Array, model), loss_history
 end
 
 save_model(path, model) = serialize(path, model)
