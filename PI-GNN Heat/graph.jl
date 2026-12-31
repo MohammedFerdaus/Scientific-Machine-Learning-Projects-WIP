@@ -1,4 +1,5 @@
 using SparseArrays
+using NNlib
 
 const NODE_FEATURE_COUNT = 4
 const EDGE_FEATURE_COUNT = 4
@@ -6,141 +7,96 @@ const EDGE_FEATURE_COUNT = 4
 function build_edges(stiffness)
     rows, columns, entries = findnz(stiffness)
     upper = rows .< columns
+    conductance = Float32.(-entries[upper])
 
-    forward_receivers = rows[upper]
-    forward_senders = columns[upper]
-    forward_conductance = Float32.(-entries[upper])
-
-    senders = vcat(forward_senders, forward_receivers)
-    receivers = vcat(forward_receivers, forward_senders)
-    conductance = vcat(forward_conductance, forward_conductance)
-
-    return (
-        senders = senders,
-        receivers = receivers,
-        conductance = conductance)
+    return (senders = vcat(columns[upper], rows[upper]),
+            receivers = vcat(rows[upper], columns[upper]),
+            conductance = vcat(conductance, conductance))
 end
 
 function build_graph(mesh, system, time_step; spacing = DEFAULT_SPACING)
     edges = build_edges(system.stiffness)
-
-    positions = Float32.(mesh.positions)
+    number_of_nodes = size(mesh.positions, 2)
+    
+    half = length(edges.senders) ÷ 2
     capacity = Float32.(system.capacity)
     
     load = Float32.(system.load)
-    is_boundary = Bool.(mesh.is_boundary)
+    is_boundary = Vector{Bool}(mesh.is_boundary)
     
-    time_step_32 = Float32(time_step)
-    spacing_32 = Float32(spacing)
-    number_of_nodes = size(positions, 2)
+    step_over_capacity = Float32.(time_step ./ system.capacity)
+    inverse_step = Float32.(system.capacity ./ time_step)
 
-    return (
-        senders = edges.senders,
-        receivers = edges.receivers,
-        conductance = edges.conductance,
-        positions = positions,
-        capacity = capacity,
-        load = load,
-        is_boundary = is_boundary,
-        time_step = time_step_32,
-        spacing = spacing_32,
-        number_of_nodes = number_of_nodes)
+    total_conductance = zeros(Float32, number_of_nodes)
+    for (receiver, value) in zip(edges.receivers, edges.conductance)
+        total_conductance[receiver] += value
+    end
+
+    node_static = permutedims(hcat(Float32.(system.capacity ./ spacing^2),
+                                   step_over_capacity .* load,
+                                   Float32.(is_boundary)))
+    offsets = Float32.((mesh.positions[:, edges.senders] .- mesh.positions[:, edges.receivers]) ./ spacing)
+    edge_static = vcat(permutedims(edges.conductance), offsets)
+
+    return (senders = edges.senders,
+            receivers = edges.receivers,
+            conductance = edges.conductance,
+            forward_conductance = permutedims(edges.conductance[1:half]),
+        
+            node_static = node_static,
+            edge_static = edge_static,
+            capacity = capacity,
+            load = load,
+        
+            is_boundary = is_boundary,
+            free_mask = Float32.(.!is_boundary),
+            step_over_capacity = step_over_capacity,
+            inverse_step = inverse_step,
+        
+            residual_scale = 1f0 ./ (inverse_step .+ total_conductance),
+            number_of_nodes = number_of_nodes)
 end
 
-function node_features(temperature, graph)
-    temp_32 = Float32.(temperature)
-    row1 = temp_32
-    row2 = graph.capacity ./ (graph.spacing^2)
-
-    row3 = (graph.load .* graph.time_step) ./ graph.capacity
-    row4 = Float32.(graph.is_boundary)
-
-    return vcat(row1', row2', row3', row4')
-    features[1, :] = row1
-    features[2, :] = row2
-
-    features[3, :] = row3
-    features[4, :] = row4
-    
-    return features
-end
+node_features(temperature, graph) = vcat(reshape(temperature, 1, :), graph.node_static)
 
 function edge_features(temperature, graph)
-    temp_32 = Float32.(temperature)
-    senders = graph.senders
+    difference = NNlib.gather(temperature, graph.senders) .- NNlib.gather(temperature, graph.receivers)
     
-    receivers = graph.receivers
-    num_edges = length(senders)
-
-    offsets = graph.positions[:, senders] .- graph.positions[:, receivers]
-    difference = temp_32[senders] .- temp_32[receivers]
-
-    return vcat(
-    graph.conductance',
-    offsets[1, :]' ./ graph.spacing,
-    offsets[2, :]' ./ graph.spacing,
-    difference')
-    
-    return features
+    return vcat(graph.edge_static, reshape(difference, 1, :))
 end
 
 function batch_graphs(graphs)
-    isempty(graphs) && error("batch_graphs requires at least one graph")
+    offsets = cumsum([graph.number_of_nodes for graph in graphs]) .-
+              [graph.number_of_nodes for graph in graphs]
+    halves = [length(graph.senders) ÷ 2 for graph in graphs]
+    forward = [1:half for half in halves]
+    backward = [half+1:2half for half in halves]
 
-    first_graph = first(graphs)
-    time_step = first_graph.time_step
-    spacing = first_graph.spacing
+    join_nodes(field) = reduce(vcat, [getproperty(graph, field) for graph in graphs])
+    join_indices(field) = reduce(vcat, vcat(
+        [getproperty(graph, field)[range] .+ offset for (graph, range, offset) in zip(graphs, forward, offsets)],
+        [getproperty(graph, field)[range] .+ offset for (graph, range, offset) in zip(graphs, backward, offsets)]))
+
+    conductance = reduce(vcat, vcat(
+        [graph.conductance[range] for (graph, range) in zip(graphs, forward)],
+        [graph.conductance[range] for (graph, range) in zip(graphs, backward)]))
     
-    for g in graphs
-        @assert g.time_step == time_step "All graphs must share the same time_step"
-        @assert g.spacing == spacing "All graphs must share the same spacing"
-    end
+    edge_static = reduce(hcat, vcat(
+        [graph.edge_static[:, range] for (graph, range) in zip(graphs, forward)],
+        [graph.edge_static[:, range] for (graph, range) in zip(graphs, backward)]))
 
-    node_counts = [g.number_of_nodes for g in graphs]
-    node_offsets = cumsum(vcat(0, node_counts[1:end-1]))
-
-    forward_senders = Vector{Int}[]
-    backward_senders = Vector{Int}[]
-    
-    forward_receivers = Vector{Int}[]
-    backward_receivers = Vector{Int}[]
-
-    forward_conductance = Vector{Float32}[]
-    backward_conductance = Vector{Float32}[]
-
-    for (g, offset) in zip(graphs, node_offsets)
-        E = length(g.conductance) ÷ 2
-        
-        push!(forward_senders, g.senders[1:E] .+ offset)
-        push!(backward_senders, g.senders[E+1:2E] .+ offset)
-        
-        push!(forward_receivers, g.receivers[1:E] .+ offset)
-        push!(backward_receivers, g.receivers[E+1:2E] .+ offset)
-        
-        push!(forward_conductance, g.conductance[1:E])
-        push!(backward_conductance, g.conductance[E+1:2E])
-    end
-
-    senders = vcat(forward_senders..., backward_senders...)
-    receivers = vcat(forward_receivers..., backward_receivers...)
-    conductance = vcat(forward_conductance..., backward_conductance...)
-
-    positions = hcat((g.positions for g in graphs)...)
-    capacity = vcat((g.capacity for g in graphs)...)
-    
-    load = vcat((g.load for g in graphs)...)
-    is_boundary = vcat((g.is_boundary for g in graphs)...)
-    number_of_nodes = sum(node_counts)
-
-    return (
-        senders = senders,
-        receivers = receivers,
-        conductance = conductance,
-        positions = positions,
-        capacity = capacity,
-        load = load,
-        is_boundary = is_boundary,
-        time_step = time_step,
-        spacing = spacing,
-        number_of_nodes = number_of_nodes)
+    return (senders = join_indices(:senders),
+            receivers = join_indices(:receivers),
+            conductance = conductance,
+            forward_conductance = reduce(hcat, [graph.forward_conductance for graph in graphs]),
+            node_static = reduce(hcat, [graph.node_static for graph in graphs]),
+            edge_static = edge_static,
+            capacity = join_nodes(:capacity),
+            load = join_nodes(:load),
+            is_boundary = join_nodes(:is_boundary),
+            free_mask = join_nodes(:free_mask),
+            step_over_capacity = join_nodes(:step_over_capacity),
+            inverse_step = join_nodes(:inverse_step),
+            residual_scale = join_nodes(:residual_scale),
+            number_of_nodes = sum(graph.number_of_nodes for graph in graphs))
 end
