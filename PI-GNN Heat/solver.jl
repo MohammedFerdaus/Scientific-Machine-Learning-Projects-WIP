@@ -6,189 +6,103 @@ const DEFAULT_TIME_STEP = 2 * DEFAULT_SPACING^2
 const MINIMUM_CONDUCTIVITY = 0.2
 const MAXIMUM_CONDUCTIVITY = 1.0
 
-function _sample_conductivity_value(generator)
-    return MINIMUM_CONDUCTIVITY + rand(generator) * (MAXIMUM_CONDUCTIVITY - MINIMUM_CONDUCTIVITY)
-end
+random_conductivity(generator) =
+    MINIMUM_CONDUCTIVITY + rand(generator) * (MAXIMUM_CONDUCTIVITY - MINIMUM_CONDUCTIVITY)
 
-function _sample_circle(positions, generator)
-    domain_length = maximum(@view positions[1, :])
+function random_circle_mask(mesh, generator)
+    domain_length = maximum(mesh.positions[1, :])
     centre_x = rand(generator) * domain_length
-    
     centre_y = rand(generator) * domain_length
     radius = (0.1 + 0.2 * rand(generator)) * domain_length
 
-    return centre_x, centre_y, radius
+    return map(eachcol(mesh.triangles)) do vertices
+        centroid_x = sum(mesh.positions[1, vertices]) / 3
+        centroid_y = sum(mesh.positions[2, vertices]) / 3
+        (centroid_x - centre_x)^2 + (centroid_y - centre_y)^2 <= radius^2
+    end
 end
 
 function sample_conductivity(mesh, generator; number_of_patches = 3)
-    positions = mesh.positions
-    triangles = mesh.triangles
-    number_of_triangles = size(triangles, 2)
-
-    background = _sample_conductivity_value(generator)
-    conductivity = fill(background, number_of_triangles)
-
+    conductivity = fill(random_conductivity(generator), size(mesh.triangles, 2))
     for _ in 1:number_of_patches
-        centre_x, centre_y, radius = _sample_circle(positions, generator)
-        radius_sq = radius^2
-        patch_value = _sample_conductivity_value(generator)
-
-        for t in 1:number_of_triangles
-            i1, i2, i3 = triangles[1, t], triangles[2, t], triangles[3, t]
-            
-            cx = (positions[1, i1] + positions[1, i2] + positions[1, i3]) / 3.0
-            cy = (positions[2, i1] + positions[2, i2] + positions[2, i3]) / 3.0
-            
-            if (cx - centre_x)^2 + (cy - centre_y)^2 <= radius_sq
-                conductivity[t] = patch_value
-            end
-        end
+        inside = random_circle_mask(mesh, generator)
+        conductivity[inside] .= random_conductivity(generator)
     end
-
+    
     return conductivity
 end
 
-function sample_source(mesh, generator; strength = 10.0)
-    positions = mesh.positions
-    triangles = mesh.triangles
-    number_of_triangles = size(triangles, 2)
-
-    source = zeros(Float64, number_of_triangles)
-    centre_x, centre_y, radius = _sample_circle(positions, generator)
-    radius_sq = radius^2
-
-    for t in 1:number_of_triangles
-        i1, i2, i3 = triangles[1, t], triangles[2, t], triangles[3, t]
-        
-        cx = (positions[1, i1] + positions[1, i2] + positions[1, i3]) / 3.0
-        cy = (positions[2, i1] + positions[2, i2] + positions[2, i3]) / 3.0
-        
-        if (cx - centre_x)^2 + (cy - centre_y)^2 <= radius_sq
-            source[t] = strength
-        end
-    end
-
-    return source
-end
+sample_source(mesh, generator; strength = 10.0) = strength .* random_circle_mask(mesh, generator)
 
 function triangle_stiffness(positions, vertex_indices, conductivity)
-    i1, i2, i3 = vertex_indices
-    x1, y1 = positions[1, i1], positions[2, i1]
-    x2, y2 = positions[1, i2], positions[2, i2]
-    x3, y3 = positions[1, i3], positions[2, i3]
-
-    b = (y2 - y3, y3 - y1, y1 - y2)
-    c = (x3 - x2, x1 - x3, x2 - x1)
-
-    area = abs(triangle_area(positions, vertex_indices))
-    scale = conductivity / (4.0 * area)
-
-    local_matrix = Matrix{Float64}(undef, 3, 3)
-    for r in 1:3
-        for col in 1:3
-            local_matrix[r, col] = scale * (b[r] * b[col] + c[r] * c[col])
-        end
-    end
-
-    return local_matrix
+    x = [positions[1, node] for node in vertex_indices]
+    y = [positions[2, node] for node in vertex_indices]
+    
+    b_values = [y[2] - y[3], y[3] - y[1], y[1] - y[2]]
+    c_values = [x[3] - x[2], x[1] - x[3], x[2] - x[1]]
+    area = triangle_area(positions, vertex_indices)
+    
+    return conductivity .* (b_values * b_values' .+ c_values * c_values') ./ (4 * area)
 end
 
 function assemble_system(mesh, conductivity, source)
-    positions = mesh.positions
-    triangles = mesh.triangles
-    
-    number_of_nodes = size(positions, 2)
-    number_of_triangles = size(triangles, 2)
+    number_of_nodes = size(mesh.positions, 2)
+    capacity = zeros(number_of_nodes)
+    load = zeros(number_of_nodes)
+    row_indices, column_indices, values = Int[], Int[], Float64[]
 
-    capacity = zeros(Float64, number_of_nodes)
-    load = zeros(Float64, number_of_nodes)
+    for (triangle, vertices) in enumerate(eachcol(mesh.triangles))
+        local_matrix = triangle_stiffness(mesh.positions, vertices, conductivity[triangle])
+        area = triangle_area(mesh.positions, vertices)
 
-    row_indices = Int[]
-    column_indices = Int[]
-    values = Float64[]
-    
-    sizehint!(row_indices, 9 * number_of_triangles)
-    sizehint!(column_indices, 9 * number_of_triangles)
-    sizehint!(values, 9 * number_of_triangles)
-
-    for t in 1:number_of_triangles
-        vertex_indices = (triangles[1, t], triangles[2, t], triangles[3, t])
-        area = abs(triangle_area(positions, vertex_indices))
-        local_matrix = triangle_stiffness(positions, vertex_indices, conductivity[t])
-
-        c_contrib = area / 3.0
-        f_contrib = source[t] * area / 3.0
-
-        for r in 1:3
-            gr = vertex_indices[r]
-            capacity[gr] += c_contrib
-            load[gr] += f_contrib
-            for col in 1:3
-                gc = vertex_indices[col]
-                push!(row_indices, gr)
-                push!(column_indices, gc)
-                push!(values, local_matrix[r, col])
+        for local_row in 1:3
+            capacity[vertices[local_row]] += area / 3
+            load[vertices[local_row]] += source[triangle] * area / 3
+            for local_column in 1:3
+                push!(row_indices, vertices[local_row])
+                push!(column_indices, vertices[local_column])
+                push!(values, local_matrix[local_row, local_column])
             end
         end
     end
 
     stiffness = sparse(row_indices, column_indices, values, number_of_nodes, number_of_nodes)
+    
     return (capacity = capacity, stiffness = stiffness, load = load)
 end
 
 function prepare_step(system, is_boundary, time_step)
-    capacity = system.capacity
-    stiffness = system.stiffness
-    load = system.load
-
-    free_nodes = findall(!, is_boundary)
+    free_nodes = findall(.!is_boundary)
     fixed_nodes = findall(is_boundary)
+    step_matrix = spdiagm(0 => system.capacity ./ time_step) + system.stiffness
 
-    step_matrix = Diagonal(capacity ./ time_step) + stiffness
-    free_block = Symmetric(step_matrix[free_nodes, free_nodes])
-    factorization = cholesky(free_block)
-    coupling = step_matrix[free_nodes, fixed_nodes]
-    
-    return (
-        free_nodes = free_nodes,
-        fixed_nodes = fixed_nodes,
-        
-        step_matrix = step_matrix,
-        factorization = factorization,
-        
-        coupling = coupling,
-        capacity = capacity,
-        load = load,
-        time_step = time_step)
+    return (free_nodes = free_nodes,
+            fixed_nodes = fixed_nodes,
+            factorization = cholesky(Symmetric(step_matrix[free_nodes, free_nodes])),
+            coupling = step_matrix[free_nodes, fixed_nodes],
+            capacity = system.capacity,
+            load = system.load,
+            time_step = time_step)
 end
 
+
 function implicit_step(temperature, cache, boundary_values)
-    next_temperature = copy(boundary_values)
+    free, fixed = cache.free_nodes, cache.fixed_nodes
+    right_hand_side = cache.capacity[free] ./ cache.time_step .* temperature[free] .+ cache.load[free]
+    right_hand_side .-= cache.coupling * boundary_values[fixed]
 
-    free = cache.free_nodes
-    fixed = cache.fixed_nodes
-    capacity = cache.capacity
-    load = cache.load
-    time_step = cache.time_step
-
-    rhs = (capacity[free] ./ time_step) .* temperature[free] .+ load[free]
-    if !isempty(fixed)
-        rhs .-= cache.coupling * boundary_values[fixed]
-    end
-
-    next_temperature[free] = cache.factorization \ rhs
+    next_temperature = Float64.(boundary_values)
+    next_temperature[free] = cache.factorization \ right_hand_side
+    
     return next_temperature
 end
 
 function solve_trajectory(initial_temperature, cache, boundary_values, number_of_steps)
-    number_of_nodes = length(initial_temperature)
-    trajectory = Matrix{Float64}(undef, number_of_nodes, number_of_steps + 1)
+    trajectory = zeros(length(initial_temperature), number_of_steps + 1)
     trajectory[:, 1] = initial_temperature
-
     for step in 1:number_of_steps
-        prev = @view trajectory[:, step]
-        trajectory[:, step + 1] = implicit_step(prev, cache, boundary_values)
+        trajectory[:, step+1] = implicit_step(trajectory[:, step], cache, boundary_values)
     end
-
+    
     return trajectory
 end
